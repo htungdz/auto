@@ -1,0 +1,9 @@
+requests>=2.31
+python-socketio[client]>=5.11
+websocket-client>=1.7
+cryptography>=42.0
+qrcode[pil]>=7.4
+Pillow>=10.0
+msgpack>=1.0.5
+telethon>=1.36
+pytesseract>=0.3.10

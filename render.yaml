@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: spiderman-lc79-sunwin
+    runtime: docker
+    region: singapore
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TOKEN
+        sync: false
+      - key: SW_TOKEN
+        sync: false
+      - key: ADMIN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: AI_KEY
+        sync: false
+      - key: PROXY
+        sync: false
