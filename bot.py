@@ -4,6 +4,7 @@ import os
 import hashlib
 import io
 import json
+import re
 import logging
 import signal
 import sys
