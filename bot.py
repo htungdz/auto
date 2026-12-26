@@ -3011,6 +3011,7 @@ class LC79BotApp:
             targets = ["md5", "tx", "xd"] if target == "all" else [normalize_table(target) or "md5"]
             if act == "toggle":
                 tk = targets[0]
+                turned_on = False
                 if ctx["tables"][tk]["auto"]:
                     ctx["tables"][tk]["auto"] = False
                     ctx["tables"][tk]["low_bal_locked"] = False
@@ -3022,27 +3023,74 @@ class LC79BotApp:
                         pass
                     self.tg.answer_callback(cb_id, f"Đã TẮT Auto {config.TABLES[tk]['short']}")
                 else:
-                    self._ensure_table_running(tg_id, tk)
+                    ok_run, err_run = self._ensure_table_running(tg_id, tk)
+                    if not ok_run:
+                        self.tg.answer_callback(
+                            cb_id,
+                            err_run or f"Không kết nối được {config.TABLES[tk]['short']}!",
+                            show_alert=True,
+                        )
+                        return
                     ctx["tables"][tk]["auto"] = True
                     ctx["tables"][tk]["low_bal_locked"] = False
                     ctx["tables"][tk]["low_bal_warned"] = False
-                    self.tg.answer_callback(cb_id, f"Đã BẬT Auto {config.TABLES[tk]['short']}")
+                    try:
+                        self.storage.save_settings(tg_id, tk, ctx["tables"][tk])
+                    except Exception:
+                        pass
+                    turned_on = True
+                    self.tg.answer_callback(cb_id, f"Đã BẬT Auto {config.TABLES[tk]['short']} — đang mở card live!")
                 if msg and "CÀI ĐẶT" in str(msg.get("text") or ""):
                     t, kb = ui.render_settings(tk, ctx["tables"][tk])
                     if edit_id:
                         self.tg.edit_message(chat_id, edit_id, t, kb)
                 else:
                     self._show_home(chat_id, edit_id, refresh_api=False)
+                if turned_on:
+                    self._push_live_card(tg_id, tk, force_new=True)
                 return
             if act == "start":
                 bal = self._sync_balance(ctx, force=True)
                 if bal is None:
                     self.tg.answer_callback(cb_id, "Không đọc được số dư!", show_alert=True)
                     return
+                started: list[str] = []
+                failed: list[str] = []
                 for tk in targets:
-                    self._ensure_table_running(tg_id, tk)
+                    ok_run, err_run = self._ensure_table_running(tg_id, tk)
+                    if not ok_run:
+                        failed.append(f"{config.TABLES[tk]['short']}: {err_run}")
+                        continue
                     ctx["tables"][tk]["auto"] = True
-                self.tg.answer_callback(cb_id, "Đã BẬT Auto!")
+                    ctx["tables"][tk]["low_bal_locked"] = False
+                    ctx["tables"][tk]["low_bal_warned"] = False
+                    try:
+                        self.storage.save_settings(tg_id, tk, ctx["tables"][tk])
+                    except Exception:
+                        pass
+                    started.append(tk)
+                if not started:
+                    self.tg.answer_callback(
+                        cb_id,
+                        " | ".join(failed) or "Không bật được Auto!",
+                        show_alert=True,
+                    )
+                    return
+                if failed:
+                    self.tg.answer_callback(
+                        cb_id,
+                        f"Đã bật {len(started)}/{len(targets)} bàn (lỗi: {', '.join(failed)})",
+                        show_alert=True,
+                    )
+                else:
+                    self.tg.answer_callback(cb_id, f"Đã BẬT Auto ({len(started)} bàn)!")
+                if len(targets) == 1 and ctx["tables"][targets[0]].get("card_msg_id") == msg_id:
+                    self._push_live_card(tg_id, targets[0], force_edit=True)
+                else:
+                    self._show_home(chat_id, edit_id, refresh_api=False)
+                    for tk in started:
+                        self._push_live_card(tg_id, tk, force_new=True)
+                return
             else:
                 for tk in targets:
                     ctx["tables"][tk]["auto"] = False
