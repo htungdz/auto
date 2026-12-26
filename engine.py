@@ -1233,9 +1233,30 @@ def clone_website_to_zip(
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     )
     sess = _req.Session()
-    sess.headers.update({"User-Agent": ua, "Accept-Language": "vi,en;q=0.9"})
+    sess.headers.update({
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Upgrade-Insecure-Requests": "1",
+        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": "navigate",
+        "Sec-Fetch-Site": "none",
+        "Sec-Fetch-User": "?1",
+    })
 
     r = sess.get(url, timeout=15, allow_redirects=True)
+    if r.status_code == 403 and url.startswith("http://"):
+        alt_url = "https://" + url[7:]
+        try:
+            r_https = sess.get(alt_url, timeout=15, allow_redirects=True)
+            if r_https.status_code < 400:
+                r = r_https
+        except Exception:
+            pass
+    if r.status_code == 403:
+        raise ValueError(
+            "Trang web này chặn truy cập tự động (403 Forbidden / Cloudflare hoặc WAF chặn IP máy chủ Render)."
+        )
     r.raise_for_status()
     base_url = r.url
     if not r.encoding or r.encoding.lower() == "iso-8859-1":
@@ -1427,25 +1448,113 @@ def clone_website_to_zip(
         flags=re.I,
     )
 
-    # Call AI for concise design breakdown report (if AI_API_KEY configured)
-    ai_used = False
-    report = (
-        f"# Phân tích giao diện: {page_title}\n\n"
-        f"- **URL gốc:** {base_url}\n"
-        f"- **Tài nguyên đã tải:** CSS: {counts['css']} | Ảnh: {counts['img']} | JS: {counts['js']} | Font: {counts['font']}\n"
-        f"- **Màu chủ đạo (Hex):** {', '.join(top_colors) if top_colors else 'Chưa phát hiện'}\n"
-        f"- **Font chữ:** {', '.join(fonts) if fonts else 'Mặc định trình duyệt'}\n\n"
-        f"Mở file `index.html` để xem giao diện offline đầy đủ ảnh & CSS.\n"
+    # Extract DOM structure, CSS variables, text outlines & asset inventory for rich Markdown report
+    def _clean_text(s: str, limit: int = 80) -> str:
+        txt = re.sub(r"<[^>]+>", " ", s)
+        txt = re.sub(r"\s+", " ", txt).strip()
+        return txt[:limit]
+
+    dom_tags = ["header", "nav", "main", "section", "article", "aside", "footer", "form", "button", "input", "a", "img", "svg", "table", "ul", "ol", "h1", "h2", "h3"]
+    dom_counts = {t: len(re.findall(rf"<{t}\b", raw_html, re.I)) for t in dom_tags}
+    meta_desc_m = re.search(r"<meta[^>]+name=[\x27\"]description[\x27\"][^>]+content=[\x27\"]([^\x27\"]+)[\x27\"]", raw_html, re.I)
+    meta_desc = _clean_text(meta_desc_m.group(1), 220) if meta_desc_m else ""
+
+    headings: list[str] = []
+    for hm in re.finditer(r"<(h[1-3])\b[^>]*>(.*?)</\1>", raw_html, re.I | re.S):
+        ht = _clean_text(hm.group(2), 90)
+        if ht:
+            headings.append(f"- `{hm.group(1).upper()}`: {ht}")
+        if len(headings) >= 25:
+            break
+
+    btn_labels: list[str] = []
+    for bm in re.finditer(r"<button\b[^>]*>(.*?)</button>", raw_html, re.I | re.S):
+        bt = _clean_text(bm.group(1), 50)
+        if bt and bt not in btn_labels:
+            btn_labels.append(bt)
+        if len(btn_labels) >= 18:
+            break
+
+    nav_links: list[str] = []
+    for am in re.finditer(r"<a\b[^>]*>(.*?)</a>", raw_html, re.I | re.S):
+        at = _clean_text(am.group(1), 40)
+        if at and at not in nav_links:
+            nav_links.append(at)
+        if len(nav_links) >= 20:
+            break
+
+    css_vars: list[str] = []
+    for vm in re.finditer(r"(--[a-zA-Z0-9_-]{2,40})\s*:\s*([^;}{\n]{1,60})", all_css_combined):
+        entry = f"`{vm.group(1)}: {vm.group(2).strip()}`"
+        if entry not in css_vars:
+            css_vars.append(entry)
+        if len(css_vars) >= 30:
+            break
+
+    # Build asset inventory tables grouped by folder
+    def _asset_table(prefix: str, title: str) -> str:
+        rows = sorted(
+            [(rel, len(data)) for rel, data in asset_bytes.items() if rel.startswith(prefix)],
+            key=lambda x: -x[1],
+        )
+        if not rows:
+            return ""
+        lines = [f"### {title} ({len(rows)} file)", "", "| File | Kích thước |", "| --- | ---: |"]
+        for rel, sz in rows[:40]:
+            lines.append(f"| `{rel}` | {sz / 1024:.1f} KB |")
+        if len(rows) > 40:
+            lines.append(f"| *...và {len(rows) - 40} file khác* | — |")
+        return "\n".join(lines)
+
+    asset_sections = [
+        _asset_table("assets/css/", "Stylesheet (CSS)"),
+        _asset_table("assets/img/", "Hình ảnh (IMG)"),
+        _asset_table("assets/js/", "Script (JS)"),
+        _asset_table("assets/font/", "Font chữ"),
+    ]
+    asset_md = "\n\n".join(s for s in asset_sections if s) or "_Không tải được tài nguyên phụ nào._"
+
+    color_md = (
+        "\n".join(f"- `{c}` (xuất hiện **{color_freq[c]}** lần)" for c in top_colors)
+        if top_colors
+        else "_Chưa phát hiện mã màu Hex rõ ràng._"
     )
+    dom_md = " | ".join(f"`<{k}>`: **{v}**" for k, v in dom_counts.items() if v > 0) or "_Không rõ_"
+    headings_md = "\n".join(headings) if headings else "_Không phát hiện thẻ `<h1>`–`<h3>`._"
+    btns_md = ", ".join(f"`{b}`" for b in btn_labels) if btn_labels else "_Không rõ_"
+    links_md = ", ".join(f"`{l}`" for l in nav_links) if nav_links else "_Không rõ_"
+    vars_md = "\n".join(f"- {v}" for v in css_vars) if css_vars else "_Không phát hiện biến CSS `:root`._"
+    html_kb = len(raw_html.encode("utf-8")) / 1024.0
+    css_kb = len(all_css_combined.encode("utf-8")) / 1024.0
+
+    # Call AI for detailed design & rebuild blueprint (if AI_API_KEY configured)
+    ai_used = False
+    ai_section = ""
     if config.AI_API_KEY and config.AI_API_BASE:
         try:
             prompt = (
-                f"Phân tích ngắn gọn bằng tiếng Việt cấu trúc giao diện web sau để lập trình viên dễ dựng lại.\n"
-                f"Title: {page_title}\nURL: {base_url}\n"
-                f"Màu hex chính: {', '.join(top_colors)}\nFonts: {', '.join(fonts)}\n"
-                f"Tài nguyên: CSS={counts['css']}, Ảnh={counts['img']}, JS={counts['js']}\n"
-                f"Trích đoạn HTML đầu trang:\n{raw_html[:3500]}\n\n"
-                f"Hãy viết báo cáo gọn gồm: 1) Bố cục tổng thể, 2) Bảng màu & phong cách, 3) Các component chính, 4) Gợi ý dựng lại sạch."
+                f"Bạn là Senior UI/UX Engineer. Hãy phân tích chi tiết bằng tiếng Việt giao diện website sau để lập trình viên hoặc AI khác có thể dựng lại chính xác 1:1.\n\n"
+                f"## Thông tin trang\n"
+                f"- Title: {page_title}\n"
+                f"- URL: {base_url}\n"
+                f"- Meta description: {meta_desc or 'N/A'}\n"
+                f"- HTML size: {html_kb:.1f} KB | CSS gộp: {css_kb:.1f} KB\n"
+                f"- Tài nguyên: CSS={counts['css']}, Ảnh={counts['img']}, JS={counts['js']}, Font={counts['font']}\n"
+                f"- Màu Hex chính (theo tần suất): {', '.join(f'{c}({color_freq[c]})' for c in top_colors)}\n"
+                f"- Font chữ: {', '.join(fonts) if fonts else 'Mặc định'}\n"
+                f"- DOM counts: {dom_md}\n"
+                f"- Headings:\n{headings_md}\n"
+                f"- Nút bấm phát hiện: {btns_md}\n"
+                f"- Liên kết menu/trang: {links_md}\n"
+                f"- Biến CSS:\n{vars_md}\n\n"
+                f"## Trích đoạn HTML (8.000 ký tự đầu)\n```html\n{raw_html[:8000]}\n```\n\n"
+                f"## Trích đoạn CSS (5.000 ký tự đầu)\n```css\n{all_css_combined[:5000]}\n```\n\n"
+                f"Hãy viết báo cáo Markdown chi tiết gồm đúng 5 mục:\n"
+                f"1. **Tổng quan kiến trúc & bố cục** (mô tả từng phần từ header tới footer, luồng đọc, dạng trang landing/app/game/dashboard)\n"
+                f"2. **Design Tokens đề xuất** (vai trò từng màu nền/surface/primary/accent/text/border, typography, spacing, border-radius, shadow)\n"
+                f"3. **Danh sách Component chính** (tên, vị trí, trạng thái hover/active nếu thấy, dữ liệu hiển thị)\n"
+                f"4. **Responsive & Hành vi tương tác** (breakpoint, grid/flex, form, modal, animation/JS cần lưu ý)\n"
+                f"5. **Lộ trình dựng lại sạch** (cấu trúc thư mục, thứ tự code HTML/CSS/JS hoặc React/Tailwind, các lưu ý tránh lỗi CORS/SPA)"
             )
             ai_resp = _req.post(
                 config.AI_API_BASE.rstrip("/") + "/chat/completions",
@@ -1453,10 +1562,10 @@ def clone_website_to_zip(
                 json={
                     "model": getattr(config, "AI_MODEL", "claude-sonnet-4-6") or "claude-sonnet-4-6",
                     "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 700,
-                    "temperature": 0.3,
+                    "max_tokens": 1800,
+                    "temperature": 0.25,
                 },
-                timeout=20,
+                timeout=35,
             )
             if ai_resp.status_code == 200:
                 ai_txt = (
@@ -1466,10 +1575,34 @@ def clone_website_to_zip(
                     .strip()
                 )
                 if ai_txt:
-                    report = report + "\n## Phân tích từ AI\n\n" + ai_txt + "\n"
+                    ai_section = f"\n---\n\n## 6. Phân tích & Blueprint dựng lại từ AI\n\n{ai_txt}\n"
                     ai_used = True
         except Exception:
             pass
+
+    report = (
+        f"# Báo cáo phân tích & tài liệu giao diện: {page_title}\n\n"
+        f"- **URL gốc:** {base_url}\n"
+        f"- **Mô tả (meta):** {meta_desc or 'Không có'}\n"
+        f"- **Kích thước:** HTML gốc `{html_kb:.1f} KB` | CSS gộp `{css_kb:.1f} KB`\n"
+        f"- **Tài nguyên đã tải:** CSS: **{counts['css']}** | Ảnh: **{counts['img']}** | JS: **{counts['js']}** | Font: **{counts['font']}**\n"
+        f"- **Font chữ phát hiện:** {', '.join(f'`{f}`' for f in fonts) if fonts else 'Mặc định trình duyệt'}\n\n"
+        f"## 1. Cấu trúc DOM & Nội dung chính\n\n"
+        f"- **Số lượng thẻ:** {dom_md}\n\n"
+        f"### Tiêu đề (H1–H3)\n{headings_md}\n\n"
+        f"### Nút bấm (Button)\n{btns_md}\n\n"
+        f"### Liên kết điều hướng (A)\n{links_md}\n\n"
+        f"## 2. Bảng màu & Design Tokens\n\n"
+        f"### Màu Hex phổ biến\n{color_md}\n\n"
+        f"### Biến CSS (`--custom-property`)\n{vars_md}\n\n"
+        f"## 3. Danh mục tài nguyên trong file ZIP\n\n"
+        f"{asset_md}\n\n"
+        f"## 4. Hướng dẫn xem & dựng lại\n\n"
+        f"- Mở `index.html` để xem bản giao diện offline (đã đổi đường dẫn ảnh/CSS/font sang thư mục `assets/`).\n"
+        f"- Dùng `raw_original.html` để đối chiếu mã nguồn gốc khi cần.\n"
+        f"- Nếu trang là SPA (React/Vue/Next.js), một số nội dung động chỉ render sau khi chạy JS trên server gốc.\n"
+        f"{ai_section}"
+    )
 
     # Build final ZIP
     zbuf = io.BytesIO()
